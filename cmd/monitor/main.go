@@ -4,6 +4,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -25,6 +26,9 @@ func main() {
 	// 1. 實體化共用記憶體 (無鎖公佈欄)
 	state := types.NewMarketState()
 
+	log.Println("[System] 正在初始化神表與微積分引擎...")
+	godTables := engine.BuildPrecomputedTables()
+
 	// 2. 啟動感知層 (Layer 1) - Binance CEX
 	log.Println("[System] 正在接通 Binance 報價管線...")
 	binanceStopC := feed.StartBinanceStream(state)
@@ -45,8 +49,10 @@ func main() {
 	solanaPumpStopC := feed.StartVaultStream(solanaWssUrl, PumpVault, 6, &state.PumpPool)
 	solanaUsdcStopC := feed.StartVaultStream(solanaWssUrl, UsdcVault, 6, &state.UsdcPool)
 
-	// 4. 啟動大腦層 (Layer 2) - 獨立 Goroutine，開始 Busy Spinning 狂算
-	go engine.StartCalculator(state)
+	// 5. 啟動大腦層 (Layer 2) - 注入煞車開關、無鎖公佈欄與神表
+	var stopEngine atomic.Bool
+	// 注意：StartCalculator 內部已經封裝了 go func()，所以這裡不加 go
+	engine.StartCalculator(&stopEngine, state, godTables)
 
 	// ==========================================
 	// 🛑 優雅關閉機制 (Graceful Shutdown)
@@ -65,6 +71,7 @@ func main() {
 	
 	// 🛑 5. 使用遙控器：關閉通道，觸發所有底層 WebSocket 斷線與記憶體清理
 	log.Println("[System] 正在切斷 Binance 與 Solana 伺服器連線...")
+	stopEngine.Store(true)
 	close(binanceStopC)
 	close(solanaPumpStopC)
 	close(solanaUsdcStopC)

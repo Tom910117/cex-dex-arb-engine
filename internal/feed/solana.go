@@ -80,7 +80,7 @@ func StartVaultStream(rpcWssUrl string, vaultAddress string, decimals int, targe
 				}
 				
 				// ==========================================
-				// 🚀 高頻解碼黑魔法 (條件 1 發生)
+				//  高頻解碼黑魔法 (條件 1 發生)
 				// ==========================================
 				data := got.Value.Data.GetBinary()
 				if len(data) >= 72 {

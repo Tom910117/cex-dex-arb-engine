@@ -4,39 +4,47 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"sort"
+	"sync/atomic"
 	"time"
+	"math/rand/v2" // Go 1.22 的無鎖極速亂數引擎
 
 	"cex-dex-shadow/internal/types"
 )
 
-// StartCalculator 接收公佈欄的指標，啟動無鎖 AMM 數學引擎
-func StartCalculator(state *types.MarketState) {
-	log.Println("[Engine] 大腦層計算引擎已啟動，加載 AMM 恆定乘積定價模型...")
+// StartCalculator 接收公佈欄與神表，啟動高頻套利大腦
+func StartCalculator(stopFlag *atomic.Bool, state *types.MarketState, godTables *GameTheoryTables) {
+	log.Println("[Engine] 大腦層計算引擎已啟動，加載賽局 CDF 神表與無鎖公佈欄...")
 
 	go func() {
-		// 紀錄上一次的狀態，用來過濾重複的數據，避免重複計算
+		// 協程私有變數：紀錄上一次計算的狀態，避免對相同的報價重複運算 (純粹的 Thread-Local，無鎖)
 		var lastPumpBid, lastPumpAsk float64
 		var lastUsdcPool, lastPumpPool float64
 
-		// 總手續費摩擦 (f): CEX(0.04%) + DEX(0.25%) + 微小滑點緩衝 = 0.003
-		fee := 0.003 
-
-		// 模擬從 Solana RPC 取得的當下網路基礎小費 g_L (單位: USDC 價值)
-		// 論文前提：只有當最大毛利 > g_L 時，套利者才會行動
-		g_L := 0.5 
+		// 摩擦係數常數化
+		f := 0.0025    // DEX 手續費 (0.25%)
+		delta := 0.0005 // CEX 手續費 (0.05%)
+		
+		// 當前網路底薪 (實戰中應從 RPC 取得，這裡模擬為 0.5 USDC)
+		g_L := 0.5
 
 		for {
+			//煞車機制：每次迴圈開頭先看一眼老闆是否下達關機指令 (耗時 < 1ns)
+			if stopFlag.Load() {
+				log.Println("[Engine] 收到關機訊號，計算大腦安全退出。")
+				return
+			}
+
 			// ==========================================
-			// 1. 光速從無鎖公佈欄讀取最新狀態
+			// 1. 光速原子讀取 (耗時 < 10ns)
 			// ==========================================
 			rawPumpBid := state.PumpBid.Load()
 			rawPumpAsk := state.PumpAsk.Load()
 			rawUsdcPool := state.UsdcPool.Load()
 			rawPumpPool := state.PumpPool.Load()
 
-			// 確保所有數據都已經成功連線並寫入 (排除剛開機為 0 的狀況)
 			if rawPumpBid == nil || rawPumpAsk == nil || rawUsdcPool == nil || rawPumpPool == nil {
-				time.Sleep(10 * time.Millisecond)
+				time.Sleep(1 * time.Millisecond)
 				continue
 			}
 
@@ -45,89 +53,171 @@ func StartCalculator(state *types.MarketState) {
 			usdcPool := rawUsdcPool.(float64)
 			pumpPool := rawPumpPool.(float64)
 
-			// 防呆：避免出現除以零的錯誤
 			if pumpBid <= 0 || pumpAsk <= 0 || usdcPool <= 0 || pumpPool <= 0 {
-				time.Sleep(10 * time.Millisecond)
+				time.Sleep(1 * time.Millisecond)
 				continue
 			}
 
 			// ==========================================
-			// 2. 只要盤口或金庫任一邊有跳動，瞬間觸發微積分計算
+			// 2. 狀態跳動檢測 (Tick Conflation 處理)
 			// ==========================================
 			if pumpBid != lastPumpBid || pumpAsk != lastPumpAsk || usdcPool != lastUsdcPool || pumpPool != lastPumpPool {
 				
-				// 📈 策略 A：DEX 便宜 ➡️ 在 DEX 買 PUMP，在 CEX 賣 PUMP
-				// --------------------------------------------------
-				// 代幣 A = USDC (我們付出的), 代幣 B = PUMP (我們得到的)
-				yA_1 := usdcPool
-				yB_1 := pumpPool
-				pA_1 := 1.0       // USDC 單位價值
-				pB_1 := pumpBid   // 在 CEX 賣出 PUMP 的即時價格
+				// 📈 策略 A：DEX 便宜 ➡️ 在 DEX 買入 PUMP，在 CEX 賣出 PUMP
+				yA := usdcPool
+				yB := pumpPool
+				pA := 1.0       // USDC 價值
+				pB := pumpBid   // CEX 賣出價格
 
-				// 套利機會乘數 O
-				O_1 := (yB_1 * pB_1) / (yA_1 * pA_1 * (1 + fee))
+				// 1-1. 計算有效流動性 L'_B
+				L_B_prime := yB * pB * (1 - delta)
 
-				if O_1 > 1.0 {
-					// 最優下單數量 D_A (需要投入的 USDC)
-					optDepositUsdc := (math.Sqrt(O_1) - 1) * yA_1
+				// 1-2. 計算有效套利空間 O'
+				oPrime := (yB * pB * (1 - delta)) / (yA * pA * (1 + f) * (1 + delta))
+
+				if oPrime > 1.0010 { // 大於 10 bps 才啟動引擎 (過濾微小雜訊)
 					
-					// 流動性深度 L_B (換算為 USD 價值)
-					L_B := yB_1 * pB_1
-					
-					// 最大毛利潤 (Gross Profit) => 也是極限小費天花板 (g_H)
-					g_H := L_B * math.Pow(1-1/math.Sqrt(O_1), 2)
+					// 1-3. 邊界防呆與 Key 映射
+					opBps := int(math.Round((oPrime - 1.0) * 10000.0))
+					if opBps > 200 {
+						opBps = 200 // 防呆：極端暴利鎖定在最高 200 BPS 表格
+					}
 
-					if g_H > g_L {
-						// 【博弈論策略區】決定實際要付出的 Jito Tip
-						myGasFee := math.Max(g_L, g_H*0.20) // 出價 20% 利潤，且不低於底線
-						netProfit := g_H - myGasFee
+					cache := godTables.Caches[opBps]
+					if cache != nil {
+						// 1-4. 計算極限毛利天花板 (直接展開 x*x 提升效能)
+						temp := 1.0 - (1.0 / math.Sqrt(oPrime))
+						g_H_max := L_B_prime * (temp * temp)
 
-						fmt.Printf("[套利發現 🚀] 買入 DEX PUMP 現貨！\n")
-						fmt.Printf("   📌 CEX 賣價: %.6f | DEX 均價約: %.6f\n", pumpBid, usdcPool/pumpPool)
-						fmt.Printf("   💰 最優下單: 投入 %.2f USDC\n", optDepositUsdc)
-						fmt.Printf("   ⛔ 絕對死線: 極限小費 g_H = %.2f U\n", g_H)
-						fmt.Printf("   🎲 賽局出價: 決定支付小費 = %.2f U\n", myGasFee)
-						fmt.Printf("   🎯 預期淨利: %.2f USDT 落袋\n", netProfit)
-						fmt.Println("--------------------------------------------------")
+						var alphaStar float64
+						var g_H float64
+
+						// ==========================================
+						// 階段 2：賽局閥值判定與出手機率鎖定
+						// ==========================================
+						if (g_H_max - g_L) >= (L_B_prime * cache.ZHat) {
+							// Case (i): 利潤豐厚局
+							alphaStar = 1.0
+							g_H = g_L + (L_B_prime * cache.ZHat)
+						} else {
+							// Case (ii): 極限內捲局
+							g_H = g_H_max
+							zMax := (g_H_max - g_L) / L_B_prime
+							
+							// 二元搜尋找 zMax，鎖定 alphaStar
+							idxMax := sort.SearchFloat64s(cache.ZArray, zMax)
+							if idxMax >= len(cache.IArray) {
+								idxMax = len(cache.IArray) - 1
+							}
+							alphaStar = cache.IArray[idxMax]
+						}
+
+						// ==========================================
+						// 階段 3：擲骰定生死與還原
+						// ==========================================
+						R := rand.Float64() // 1~2 奈秒極速無鎖亂數
+
+						if R > alphaStar {
+							log.Printf("[撤退] O' = %.4f | 出手機率 %.2f%% | 骰出 %.4f -> 放棄內捲\n", oPrime, alphaStar*100, R)
+						} else {
+							// 果斷出擊：二元搜尋找 R 在 IArray 的位置
+							idxTarget := sort.SearchFloat64s(cache.IArray, R)
+							if idxTarget >= len(cache.ZArray) {
+								idxTarget = len(cache.ZArray) - 1
+							}
+
+							zTarget := cache.ZArray[idxTarget]
+							xTarget := cache.XArray[idxTarget]
+
+							// 還原物理參數
+							myGasFee := g_H - (L_B_prime * zTarget)
+							amountInUsdc := yA * xTarget
+							netProfit := g_H_max - myGasFee
+
+							fmt.Printf("[套利出擊 🚀] 買入 DEX，賣出 CEX (O' = %.4f)\n", oPrime)
+							fmt.Printf("   📈 出手機率: %.2f%% | 骰子結果: %.4f (勝)\n", alphaStar*100, R)
+							fmt.Printf("   💰 下單投入: %.2f USDC\n", amountInUsdc)
+							fmt.Printf("   ⛔ 天花板:   %.2f U\n", g_H)
+							fmt.Printf("   🎲 賽局小費: %.2f U (Z=%.8f)\n", myGasFee, zTarget)
+							fmt.Printf("   🎯 預期淨利: %.2f U\n", netProfit)
+							fmt.Println("--------------------------------------------------")
+						}
 					}
 				}
 
-				// 📉 策略 B：CEX 便宜 ➡️ 在 CEX 買 PUMP，在 DEX 賣 PUMP
-				// --------------------------------------------------
-				// 代幣 A = PUMP (我們付出的), 代幣 B = USDC (我們得到的)
-				yA_2 := pumpPool
-				yB_2 := usdcPool
-				pA_2 := pumpAsk   // 在 CEX 買入 PUMP 的成本
-				pB_2 := 1.0       // 換得 USDC 的單位價值
+				// 📉 策略 B：CEX 便宜 ➡️ 在 CEX 買入 PUMP，在 DEX 賣出 PUMP
+				yA_B := pumpPool
+				yB_B := usdcPool
+				pA_B := pumpAsk   // CEX 買價 (Ask)
+				pB_B := 1.0       // USDC 價值
 
-				O_2 := (yB_2 * pB_2) / (yA_2 * pA_2 * (1 + fee))
+				// 1-1. 計算有效流動性 L'_B
+				LB_prime_B := yB_B * pB_B * (1 - delta)
 
-				if O_2 > 1.0 {
-					optDepositPump := (math.Sqrt(O_2) - 1) * yA_2
-					L_B := yB_2 * pB_2
-					g_H := L_B * math.Pow(1-1/math.Sqrt(O_2), 2)
+				// 1-2. 計算有效套利空間 O'
+				oPrime_B := (yB_B * pB_B * (1 - delta)) / (yA_B * pA_B * (1 + f) * (1 + delta))
 
-					if g_H > g_L {
-						myGasFee := math.Max(g_L, g_H*0.20)
-						netProfit := g_H - myGasFee
+				if oPrime_B > 1.0010 { 
+					
+					opBps_B := int(math.Round((oPrime_B - 1.0) * 10000.0))
+					if opBps_B > 200 { opBps_B = 200 }
 
-						fmt.Printf("[套利發現 💥] 賣出 DEX PUMP 現貨！\n")
-						fmt.Printf("   📌 CEX 買價: %.6f | DEX 均價約: %.6f\n", pumpAsk, usdcPool/pumpPool)
-						fmt.Printf("   💰 最優下單: 投入 %.2f 顆 PUMP\n", optDepositPump)
-						fmt.Printf("   ⛔ 絕對死線: 極限小費 g_H = %.2f U\n", g_H)
-						fmt.Printf("   🎲 賽局出價: 決定支付小費 = %.2f U\n", myGasFee)
-						fmt.Printf("   🎯 預期淨利: %.2f USDT 落袋\n", netProfit)
-						fmt.Println("--------------------------------------------------")
+					cache_B := godTables.Caches[opBps_B] // O(1) 陣列直取
+					if cache_B != nil {
+						temp_B := 1.0 - (1.0 / math.Sqrt(oPrime_B))
+						g_H_max_B := LB_prime_B * (temp_B * temp_B)
+
+						var alphaStar_B float64
+						var g_H_B float64
+
+						// 階段 2：賽局閥值判定
+						if (g_H_max_B - g_L) >= (LB_prime_B * cache_B.ZHat) {
+							alphaStar_B = 1.0
+							g_H_B = g_L + (LB_prime_B * cache_B.ZHat)
+						} else {
+							g_H_B = g_H_max_B
+							zMax_B := (g_H_max_B - g_L) / LB_prime_B
+							
+							idxMax_B := sort.SearchFloat64s(cache_B.ZArray, zMax_B)
+							if idxMax_B >= len(cache_B.IArray) { idxMax_B = len(cache_B.IArray) - 1 }
+							alphaStar_B = cache_B.IArray[idxMax_B]
+						}
+
+						// 階段 3：擲骰與還原
+						R_B := rand.Float64() 
+
+						if R_B > alphaStar_B {
+							log.Printf("[撤退] O' = %.4f | 骰出 %.4f > 出手機率 %.2f%%\n", oPrime_B, R_B, alphaStar_B*100)
+						} else {
+							idxTarget_B := sort.SearchFloat64s(cache_B.IArray, R_B)
+							if idxTarget_B >= len(cache_B.ZArray) { idxTarget_B = len(cache_B.ZArray) - 1 }
+
+							zTarget_B := cache_B.ZArray[idxTarget_B]
+							xTarget_B := cache_B.XArray[idxTarget_B]
+
+							myGasFee_B := g_H_B - (LB_prime_B * zTarget_B)
+							amountInPump := yA_B * xTarget_B // 實際投入 DEX 的 PUMP 數量
+							netProfit_B := g_H_max_B - myGasFee_B
+
+							fmt.Printf("[套利出擊 💥] 在 CEX 買，往 DEX 倒貨 (O' = %.4f)\n", oPrime_B)
+							fmt.Printf("   📈 出手機率: %.2f%% | 骰子結果: %.4f (勝)\n", alphaStar_B*100, R_B)
+							fmt.Printf("   💰 下單投入: %.2f PUMP\n", amountInPump)
+							fmt.Printf("   ⛔ 天花板:   %.2f U\n", g_H_B)
+							fmt.Printf("   🎲 賽局小費: %.2f U\n", myGasFee_B)
+							fmt.Printf("   🎯 預期淨利: %.2f U\n", netProfit_B)
+							fmt.Println("--------------------------------------------------")
+						}
 					}
 				}
+				
 
-				// 更新本地狀態
+				// 更新本地紀錄
 				lastPumpBid, lastPumpAsk = pumpBid, pumpAsk
 				lastUsdcPool, lastPumpPool = usdcPool, pumpPool
 			}
 			
-			// 避免 for 迴圈瘋狂空轉榨乾 CPU
-			time.Sleep(2 * time.Millisecond)
+			// 防空轉，根據硬體效能微調。若要壓榨極限，可改為 runtime.Gosched()
+			time.Sleep(1 * time.Millisecond) 
 		}
 	}()
 }
