@@ -1,4 +1,4 @@
-package feed
+package arbitrage
 
 import (
 	"context"
@@ -6,6 +6,7 @@ import (
 	"log"
 	"sync/atomic"
 	"time"
+	"math"
 
 	"github.com/gagliardetto/solana-go"
 	"github.com/gagliardetto/solana-go/rpc"
@@ -17,7 +18,7 @@ import (
 // vaultAddress: 目標 Token Vault (金庫) 地址
 // decimals: 代幣小數點位數 (USDC=6, SOL=9)
 // targetState: 大腦公佈欄的 atomic.Value
-func StartVaultStream(rpcWssUrl string, vaultAddress string, decimals int, targetState *atomic.Value) chan struct{} {
+func startVaultStream(rpcWssUrl string, vaultAddress string, decimals int, targetState *atomic.Uint64) chan struct{} {
 	masterStopC := make(chan struct{})
 	pubkey := solana.MustPublicKeyFromBase58(vaultAddress)
 	
@@ -89,7 +90,7 @@ func StartVaultStream(rpcWssUrl string, vaultAddress string, decimals int, targe
 					realAmount := float64(rawAmount) / divisor
 					
 					// 無鎖寫入大腦
-					targetState.Store(realAmount)
+					targetState.Store(math.Float64bits(realAmount))
 					
 				}
 			}

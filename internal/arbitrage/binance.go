@@ -1,11 +1,11 @@
-package feed
+package arbitrage
 
 import (
 	"log"
 	"strconv"
 	"time"
+	"math"
 
-	"cex-dex-shadow/internal/types"
 	"github.com/adshao/go-binance/v2/futures"
 )
 
@@ -15,7 +15,7 @@ func strToFloat(s string) float64 {
 }
 
 // StartBinanceStream 啟動具備自動重連能力的通道，並回傳「總遙控器」
-func StartBinanceStream(state *types.MarketState) chan struct{} {
+func startBinanceStream(state *marketState) chan struct{} {
 	// 1. 我們自己打造一把「總遙控器」，用來給 main.go 終止整個重連機制
 	masterStopC := make(chan struct{})
 
@@ -30,11 +30,11 @@ func StartBinanceStream(state *types.MarketState) chan struct{} {
 			doneC, innerStopC, err := futures.WsCombinedBookTickerServe(symbols, func(event *futures.WsBookTickerEvent) {
 				switch event.Symbol {
 				case "PUMPUSDT":
-					state.PumpBid.Store(strToFloat(event.BestBidPrice))
-					state.PumpAsk.Store(strToFloat(event.BestAskPrice))
+					state.pumpBid.Store(math.Float64bits(strToFloat(event.BestBidPrice)))
+					state.pumpAsk.Store(math.Float64bits(strToFloat(event.BestAskPrice)))
 				case "SOLUSDT":
-					state.SolBid.Store(strToFloat(event.BestBidPrice))
-					state.SolAsk.Store(strToFloat(event.BestAskPrice))
+					state.solBid.Store(math.Float64bits(strToFloat(event.BestBidPrice)))
+					state.solAsk.Store(math.Float64bits(strToFloat(event.BestAskPrice)))
 				}
 			}, func(err error) {
 				log.Printf("[Feed 網路異常] Binance WS 發生錯誤: %v", err)

@@ -1,4 +1,4 @@
-package engine
+package arbitrage
 
 import (
 	"log"
@@ -6,7 +6,7 @@ import (
 )
 
 // OPrimeCache 儲存特定套利空間 (O') 下的所有預算陣列
-type OPrimeCache struct {
+type oPrimeCache struct {
 	ZHat   float64
 	ZArray []float64
 	XArray []float64
@@ -14,9 +14,9 @@ type OPrimeCache struct {
 }
 
 // GameTheoryTables 全域唯讀查表庫(長度 250，足以涵蓋 0 到 249 bps)
-type GameTheoryTables struct {
+type gameTheoryTables struct {
 	// Key: (O_prime - 1.0) * 10000。例如 O_prime = 1.0015, Key = 15
-	Caches [250]*OPrimeCache
+	Caches [250]*oPrimeCache
 }
 
 // 數學函式區 (對應論文公式)
@@ -52,10 +52,10 @@ func partialKx(x, xBar float64) float64 {
 }
 
 // BuildPrecomputedTables 系統啟動時的初始化引擎 (階段一)
-func BuildPrecomputedTables() *GameTheoryTables {
+func buildPrecomputedTables() *gameTheoryTables {
 	log.Println("[Engine] 開始建立賽局理論 CDF 查表快取...")
 	// 初始化固定長度陣列
-	tables := &GameTheoryTables{}
+	tables := &gameTheoryTables{}
 
 	// 遍歷實戰中可能出現的套利空間，例如 O' 從 1.0010 到 1.0200 (10 到 200 bps)
 
@@ -68,7 +68,7 @@ func BuildPrecomputedTables() *GameTheoryTables {
 		// 2. 動態計算專屬步長 dZ (目標：強迫切出約 5000 步)
 		dZ := 0.0002 / vFunc(currentX)
 
-		cache := &OPrimeCache{
+		cache := &oPrimeCache{
 			ZArray: make([]float64, 0, 10000),
 			XArray: make([]float64, 0, 10000),
 			IArray: make([]float64, 0, 10000),
